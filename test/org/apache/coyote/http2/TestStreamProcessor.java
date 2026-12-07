@@ -24,6 +24,8 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import jakarta.servlet.AsyncContext;
 import jakarta.servlet.ServletException;
@@ -532,6 +534,148 @@ public class TestStreamProcessor extends Http2TestBase {
     }
 
 
+    /*
+     * An error on the container thread after startAsync() but before Servlet.service() exits places the async state
+     * machine in the MUST_ERROR state. If that state is not treated as an async error, the async request is not
+     * completed and an IllegalStateException is triggered when Servlet.service() exits. That fails the connection and
+     * returns the request and response for the stream to the pool without the associated Servlet request and response
+     * having been recycled, exposing the data from that request to the next stream that re-uses them.
+     */
+    @Test
+    public void testAsyncErrorBeforeServiceExitClearedOnRecycle() throws Exception {
+        enableHttp2();
+
+        Tomcat tomcat = getTomcatInstance();
+
+        Context ctxt = getProgrammaticRootContext();
+        Tomcat.addServlet(ctxt, "simple", new SimpleServlet());
+        ctxt.addServletMappingDecoded("/simple", "simple");
+        Wrapper w = Tomcat.addServlet(ctxt, "asyncError", new AsyncErrorBeforeServiceExit());
+        w.setAsyncSupported(true);
+        ctxt.addServletMappingDecoded("/asyncError", "asyncError");
+        Tomcat.addServlet(ctxt, "attribute", new RequestAttributeServlet());
+        ctxt.addServletMappingDecoded("/attribute", "attribute");
+
+        tomcat.start();
+
+        openClientConnection();
+        doHttpUpgrade();
+        sendClientPreface();
+        validateHttp2InitialResponse();
+
+        byte[] frameHeader = new byte[9];
+        ByteBuffer headersPayload = ByteBuffer.allocate(128);
+        buildGetRequest(frameHeader, headersPayload, null, 3, "/asyncError");
+        writeFrame(frameHeader, headersPayload);
+
+        while (!output.getTrace().contains("3-EndOfStream") && !output.getTrace().contains("0-Goaway")) {
+            parser.readFrame();
+        }
+        // The container must complete the async request with an error response without failing the connection
+        String trace = output.getTrace();
+        Assert.assertFalse(trace, trace.contains("0-Goaway"));
+        Assert.assertTrue(trace, trace.contains("3-Header-[:status]-[500]"));
+        output.clearTrace();
+
+        // Requests for streams 1 and 3 need to be returned to the pool before the request for stream 5 is received
+        waitForRecycledRequests(2);
+
+        // The request for stream 5 re-uses the request from stream 3 and must not see any data from stream 3
+        output.setTraceBody(true);
+        headersPayload.clear();
+        buildGetRequest(frameHeader, headersPayload, null, 5, "/attribute");
+        writeFrame(frameHeader, headersPayload);
+
+        while (!output.getTrace().contains("5-EndOfStream") && !output.getTrace().contains("0-Goaway")) {
+            parser.readFrame();
+        }
+        trace = output.getTrace();
+        Assert.assertTrue(trace, trace.contains("5-Header-[:status]-[200]"));
+        Assert.assertTrue(trace, trace.contains("5-Body-null\n"));
+        Assert.assertFalse(trace, trace.contains(AsyncErrorBeforeServiceExit.ATTRIBUTE_VALUE));
+    }
+
+
+    /*
+     * If an asynchronous request times out while a non-container thread is still using the response (e.g. blocked in a
+     * write), the request and response for the stream must not be returned to the pool for re-use. If they are, data
+     * subsequently written by the non-container thread is written to the response of the stream that re-uses them.
+     * Facades are not discarded so that the late write by the application reaches the shared objects deterministically.
+     */
+    @Test
+    public void testAsyncTimeoutRequestAndResponseNotReused() throws Exception {
+        enableHttp2();
+
+        Tomcat tomcat = getTomcatInstance();
+        tomcat.getConnector().setDiscardFacades(false);
+
+        Context ctxt = getProgrammaticRootContext();
+        Tomcat.addServlet(ctxt, "simple", new SimpleServlet());
+        ctxt.addServletMappingDecoded("/simple", "simple");
+        AsyncTimeoutRetainWriter asyncTimeoutServlet = new AsyncTimeoutRetainWriter();
+        Wrapper w = Tomcat.addServlet(ctxt, "asyncTimeout", asyncTimeoutServlet);
+        w.setAsyncSupported(true);
+        ctxt.addServletMappingDecoded("/asyncTimeout", "asyncTimeout");
+        BlockingServlet blockingServlet = new BlockingServlet();
+        Tomcat.addServlet(ctxt, "blocking", blockingServlet);
+        ctxt.addServletMappingDecoded("/blocking", "blocking");
+
+        tomcat.start();
+
+        openClientConnection();
+        doHttpUpgrade();
+        sendClientPreface();
+        validateHttp2InitialResponse();
+
+        byte[] frameHeader = new byte[9];
+        ByteBuffer headersPayload = ByteBuffer.allocate(128);
+        buildGetRequest(frameHeader, headersPayload, null, 3, "/asyncTimeout");
+        writeFrame(frameHeader, headersPayload);
+
+        // No AsyncListener so the container completes the request with an error response once the timeout fires
+        while (!output.getTrace().contains("3-EndOfStream") && !output.getTrace().contains("3-RST-") &&
+                !output.getTrace().contains("0-Goaway")) {
+            parser.readFrame();
+        }
+        String trace = output.getTrace();
+        Assert.assertFalse(trace, trace.contains("0-Goaway"));
+        Assert.assertTrue(trace, trace.contains("3-Header-[:status]-[500]"));
+        output.clearTrace();
+
+        // Requests for streams 1 and 3 need to be recycled before the request for stream 5 is received
+        waitForRecycledRequests(2);
+
+        output.setTraceBody(true);
+        headersPayload.clear();
+        buildGetRequest(frameHeader, headersPayload, null, 5, "/blocking");
+        writeFrame(frameHeader, headersPayload);
+
+        // Wait until the request for stream 5 is being processed
+        Assert.assertTrue(blockingServlet.entered.await(10, TimeUnit.SECONDS));
+
+        // The application still holds the writer for stream 3 and writes to it after stream 3 has been closed
+        PrintWriter staleWriter = asyncTimeoutServlet.writer;
+        Assert.assertNotNull(staleWriter);
+        try {
+            staleWriter.print(AsyncTimeoutRetainWriter.STALE_DATA);
+            staleWriter.flush();
+        } catch (RuntimeException e) {
+            // May happen as the response for stream 3 has been recycled
+        }
+        blockingServlet.release.countDown();
+
+        while (!output.getTrace().contains("5-EndOfStream") && !output.getTrace().contains("5-RST-") &&
+                !output.getTrace().contains("0-Goaway")) {
+            parser.readFrame();
+        }
+        trace = output.getTrace();
+        // Data written for stream 3 must not be sent as part of the response for stream 5
+        Assert.assertFalse(trace, trace.contains(AsyncTimeoutRetainWriter.STALE_DATA));
+        Assert.assertTrue(trace, trace.contains("5-Header-[:status]-[200]"));
+        Assert.assertTrue(trace, trace.contains("5-Body-OK\n"));
+    }
+
+
     private void waitForRecycledRequests(int count) throws InterruptedException {
         /*
          * The request statistics are updated by StreamProcessor.recycle() immediately before the request is returned to
@@ -602,6 +746,88 @@ public class TestStreamProcessor extends Http2TestBase {
                     }
                 }
             });
+        }
+    }
+
+
+    private static final class AsyncErrorBeforeServiceExit extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        static final String ATTRIBUTE_NAME = "org.apache.coyote.http2.TestStreamProcessor.attribute";
+        static final String ATTRIBUTE_VALUE = "AsyncErrorBeforeServiceExit-private-data";
+
+        @Override
+        protected void doGet(HttpServletRequest request, HttpServletResponse response)
+                throws ServletException, IOException {
+
+            request.setAttribute(ATTRIBUTE_NAME, ATTRIBUTE_VALUE);
+            request.startAsync(request, response);
+            // Error before service() exits. No AsyncListener calls complete() or dispatch().
+            throw new ServletException();
+        }
+    }
+
+
+    private static final class RequestAttributeServlet extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        protected void doGet(HttpServletRequest request, HttpServletResponse response)
+                throws ServletException, IOException {
+
+            response.setContentType("text/plain");
+            response.setCharacterEncoding("UTF-8");
+            response.getWriter().print(request.getAttribute(AsyncErrorBeforeServiceExit.ATTRIBUTE_NAME));
+        }
+    }
+
+
+    private static final class AsyncTimeoutRetainWriter extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        static final String STALE_DATA = "AsyncTimeoutRetainWriter-stale-data";
+
+        private transient volatile PrintWriter writer;
+
+        @Override
+        protected void doGet(HttpServletRequest request, HttpServletResponse response)
+                throws ServletException, IOException {
+
+            response.setContentType("text/plain");
+            response.setCharacterEncoding("UTF-8");
+
+            AsyncContext asyncContext = request.startAsync(request, response);
+            asyncContext.setTimeout(1000);
+            // Writer retained for use by a non-container thread. No AsyncListener calls complete() or dispatch().
+            writer = response.getWriter();
+        }
+    }
+
+
+    private static final class BlockingServlet extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        private final transient CountDownLatch entered = new CountDownLatch(1);
+        private final transient CountDownLatch release = new CountDownLatch(1);
+
+        @Override
+        protected void doGet(HttpServletRequest request, HttpServletResponse response)
+                throws ServletException, IOException {
+
+            entered.countDown();
+            try {
+                release.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                throw new ServletException(e);
+            }
+
+            response.setContentType("text/plain");
+            response.setCharacterEncoding("UTF-8");
+            response.getWriter().print("OK");
         }
     }
 
